@@ -27,7 +27,7 @@
     "@types/bun": "latest",
     "@types/inquirer": "^9.0.7",
     "bun-types": "latest",
-    "typescript": "^5.0.0"
+    "typescript": "^6.0.3"
   },
   "keywords": [
     "secrets",
