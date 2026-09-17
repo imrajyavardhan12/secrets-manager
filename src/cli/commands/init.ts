@@ -9,7 +9,6 @@ export function createInitCommand(): Command {
   return new Command('init')
     .description('Initialize a new vault')
     .option('--force', 'Overwrite existing vault')
-    .option('--timeout <mins>', 'Auto-lock timeout in minutes', '15')
     .action(async (options) => {
       try {
         const vault = getVaultManager();
@@ -23,9 +22,7 @@ export function createInitCommand(): Command {
         }
 
         const password = await promptNewMasterPassword();
-        const timeout = parseInt(options.timeout, 10);
-
-        vault.initialize(password, { force: options.force, timeout });
+        vault.initialize(password, { force: options.force });
 
         success(`Vault initialized at ${SECRETS_DIR}/`);
         warning('Remember your master password - it cannot be recovered!');

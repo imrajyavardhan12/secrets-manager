@@ -13,7 +13,7 @@ export class VaultNotInitializedError extends SecretsError {
 
 export class VaultLockedError extends SecretsError {
   constructor() {
-    super('Vault is locked. Run: secrets unlock', 'VAULT_LOCKED');
+    super('Vault is locked. Re-run the command and enter your Master Password.', 'VAULT_LOCKED');
   }
 }
 
@@ -95,6 +95,15 @@ export class VaultCorruptedError extends SecretsError {
   }
 }
 
+export class UnsupportedVaultVersionError extends SecretsError {
+  constructor(version: string) {
+    super(
+      `Vault schema version '${version}' is not supported by this release. Upgrade secrets-cli before opening it.`,
+      'UNSUPPORTED_VAULT_VERSION'
+    );
+  }
+}
+
 export class DecryptionError extends SecretsError {
   constructor() {
     super(
@@ -131,14 +140,47 @@ export class SecretValueTooLargeError extends SecretsError {
   }
 }
 
-export class SessionExpiredError extends SecretsError {
+export class LegacySessionCleanupError extends SecretsError {
   constructor() {
-    super('Session expired. Please unlock the vault again.', 'SESSION_EXPIRED');
+    super(
+      'Could not remove an insecure legacy Session file. Check permissions for ~/.secrets/session and try again.',
+      'LEGACY_SESSION_CLEANUP_FAILED'
+    );
   }
 }
 
-export class SessionInvalidError extends SecretsError {
+export class BackupNotFoundError extends SecretsError {
+  constructor(path: string) {
+    super(`Backup file not found: ${path}`, 'BACKUP_NOT_FOUND');
+  }
+}
+
+export class InvalidBackupError extends SecretsError {
+  constructor(reason: string) {
+    super(`Invalid backup: ${reason}`, 'INVALID_BACKUP');
+  }
+}
+
+export class BackupPasswordRequiredError extends SecretsError {
   constructor() {
-    super('Invalid session. Please unlock the vault again.', 'SESSION_INVALID');
+    super('Backup is encrypted. A backup password is required.', 'BACKUP_PASSWORD_REQUIRED');
+  }
+}
+
+export class InvalidBackupPasswordError extends SecretsError {
+  constructor() {
+    super('Backup password must be at least 12 characters.', 'INVALID_BACKUP_PASSWORD');
+  }
+}
+
+export class BackupDecryptionError extends SecretsError {
+  constructor() {
+    super('Backup authentication failed. The backup password or file is invalid.', 'BACKUP_DECRYPTION_FAILED');
+  }
+}
+
+export class InvalidBackupVaultPasswordError extends SecretsError {
+  constructor() {
+    super('The restored Vault Master Password is incorrect.', 'INVALID_BACKUP_VAULT_PASSWORD');
   }
 }

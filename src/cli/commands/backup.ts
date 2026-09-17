@@ -1,13 +1,13 @@
 import { Command } from 'commander';
 import { getVaultManager } from '../../core/vault.js';
 import { BackupManager } from '../../core/backup.js';
-import { ensureUnlocked } from '../prompts.js';
+import { ensureUnlocked, promptBackupPassword } from '../prompts.js';
 import { success, info, displayError } from '../output.js';
 import { statSync } from 'fs';
 
 export function createBackupCommand(): Command {
   return new Command('backup')
-    .description('Create encrypted backup')
+    .description('Create an encrypted, atomic, integrity-checked Vault backup')
     .option('-o, --output <file>', 'Output file')
     .action(async (options) => {
       try {
@@ -20,19 +20,19 @@ export function createBackupCommand(): Command {
 
         await ensureUnlocked(vault);
 
+        const backupPassword = await promptBackupPassword();
         const backupManager = new BackupManager();
-        const { path, metadata } = backupManager.createBackup(options.output);
+        const { path, metadata } = backupManager.createBackup(options.output, backupPassword);
 
         const stats = statSync(path);
         const sizeKB = Math.round(stats.size / 1024);
 
-        const secrets = vault.listSecrets();
-
         success(`Backup created: ${path}`);
         console.log(`  Size: ${sizeKB} KB`);
-        console.log(`  Secrets: ${secrets.length}`);
+        console.log(`  Secrets: ${metadata.secrets_count}`);
+        console.log(`  Additional encryption: ${metadata.encrypted ? 'yes' : 'no'}`);
         console.log();
-        info('Store this file securely - it contains all your secrets!');
+        info('Store this file securely - it contains your complete encrypted Vault.');
       } catch (err) {
         displayError(err as Error);
         process.exit(1);

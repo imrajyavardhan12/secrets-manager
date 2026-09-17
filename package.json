@@ -12,7 +12,9 @@
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",
     "build": "bun build src/cli/index.ts --outdir dist --target bun --minify",
-    "prepublishOnly": "bun run build",
+    "check:dist": "bun run build && git diff --exit-code -- dist/index.js",
+    "ci": "bun run typecheck && bun test && bun run check:dist",
+    "prepublishOnly": "bun run ci",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -54,6 +56,7 @@
   "files": [
     "dist",
     "README.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "engines": {

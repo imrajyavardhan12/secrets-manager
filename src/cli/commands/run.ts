@@ -1,12 +1,10 @@
 import { Command } from 'commander';
 import { spawn } from 'bun';
-import { Database } from 'bun:sqlite';
 import { getVaultManager } from '../../core/vault.js';
-import { ProjectManager } from '../../core/project.js';
 import { ensureUnlocked } from '../prompts.js';
+import { withProjectManager } from '../project-context.js';
 import { info, displayError } from '../output.js';
 import { validateEnvironment } from '../../utils/validation.js';
-import { VAULT_DB_PATH } from '../../utils/constants.js';
 import { ProjectNotInitializedError } from '../../utils/errors.js';
 import type { Environment } from '../../types/index.js';
 
@@ -27,21 +25,27 @@ export function createRunCommand(): Command {
 
         await ensureUnlocked(vault);
 
-        const projectPath = process.cwd();
-        const db = new Database(VAULT_DB_PATH);
-        const projectManager = new ProjectManager(db);
+        const { projectPath, environment, linkedKeys, secrets } = withProjectManager(projectManager => {
+          const projectPath = projectManager.findProjectRoot(process.cwd());
+          if (!projectPath || !projectManager.isProjectInitialized(projectPath)) {
+            throw new ProjectNotInitializedError();
+          }
 
-        let environment: Environment;
-        if (options.env) {
-          environment = validateEnvironment(options.env) as Environment;
-        } else {
-          environment = projectManager.detectEnvironment(projectPath) as Environment;
-        }
+          const environment = options.env
+            ? validateEnvironment(options.env) as Environment
+            : projectManager.detectEnvironment(projectPath) as Environment;
+          const linkedKeys = projectManager.getLinkedSecretKeys(projectPath, environment);
+          const secrets = vault.getSecretsForProject(linkedKeys, environment);
 
-        const secrets = vault.getSecretsForSync(environment);
+          return { projectPath, environment, linkedKeys, secrets };
+        });
         const secretCount = Object.keys(secrets).length;
 
-        db.close();
+        if (linkedKeys.length === 0) {
+          info(`No secrets linked to this project for ${environment}`);
+        } else if (secretCount === 0) {
+          info(`Linked secrets have no values for ${environment}`);
+        }
 
         if (secretCount > 0) {
           info(`Injecting ${secretCount} secrets into environment`);

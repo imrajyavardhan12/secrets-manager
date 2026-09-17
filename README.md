@@ -48,7 +48,10 @@ $ secrets list
 └─────────────────────┴─────────────┴─────────────────────┘
 ```
 
-**Encrypted with AES-256-GCM. Protected by your master password. Always.**
+**Encrypted with authenticated AES-256-GCM and protected by your master password.**
+
+> [!WARNING]
+> The current 1.x release is undergoing security hardening. Versioned Secret ciphertext migration and identity binding remain incomplete. Review [SECURITY.md](SECURITY.md) before using this tool for production credentials.
 
 ---
 
@@ -59,8 +62,8 @@ $ secrets list
 | Encrypted at rest | ❌ | ✅ |
 | Environment separation | ❌ | ✅ |
 | Audit trail | ❌ | ✅ |
-| Auto-lock protection | ❌ | ✅ |
-| Brute-force protection | ❌ | ✅ |
+| Memory-only Master Key | ❌ | ✅ |
+| CLI attempt limiting | ❌ | ✅ |
 | Team sharing (encrypted) | ❌ | ✅ |
 | Works offline | ✅ | ✅ |
 | No cloud dependency | ✅ | ✅ |
@@ -69,10 +72,10 @@ $ secrets list
 
 ## ✨ Features
 
-- **Military-grade encryption** — AES-256-GCM with PBKDF2 key derivation (100K iterations)
+- **Authenticated encryption** — AES-256-GCM with PBKDF2 key derivation (100K iterations)
 - **Environment separation** — Manage `dev`, `staging`, and `prod` secrets separately
-- **Auto-lock** — Vault automatically locks after 15 minutes of inactivity
-- **Brute-force protection** — Locks out after 3 failed attempts
+- **Memory-only keys** — Every CLI invocation authenticates; Master Key material is never persisted as a Session
+- **CLI attempt limiting** — Temporarily locks the CLI after 3 failed attempts
 - **Audit logging** — Track every secret access
 - **Team sharing** — Export encrypted bundles for your team
 - **Git-friendly** — Never accidentally commit secrets again
@@ -126,11 +129,16 @@ secrets add API_KEY "sk_live_xxx" --env prod
 # Get a single secret
 secrets get DATABASE_URL
 
-# Sync to .env file
-secrets sync
+# Authorize secrets for the current project
+secrets project init
+secrets project link DATABASE_URL
+secrets project link API_KEY --env prod
 
-# Or inject directly into a command
-secrets run npm start
+# Sync authorized secrets to .env
+secrets sync --env prod
+
+# Or inject authorized secrets directly into a command
+secrets run --env prod npm start
 ```
 
 ---
@@ -153,8 +161,6 @@ secrets run npm start
 
 | Command | Description |
 |---------|-------------|
-| `secrets lock` | Lock the vault immediately |
-| `secrets unlock` | Unlock the vault |
 | `secrets change-password` | Change your master password |
 | `secrets health` | Check vault health and stats |
 | `secrets audit [key]` | View access logs |
@@ -164,16 +170,19 @@ secrets run npm start
 | Command | Description |
 |---------|-------------|
 | `secrets project init` | Initialize secrets for current project |
-| `secrets project list` | List linked projects |
-| `secrets sync` | Sync secrets to `.env` file |
-| `secrets run <cmd>` | Run command with secrets injected |
+| `secrets project link <key>` | Authorize a secret for the current project |
+| `secrets project unlink <key>` | Remove a project authorization |
+| `secrets project secrets` | List requested secrets and local approval status |
+| `secrets project list` | List registered projects |
+| `secrets sync` | Sync authorized secrets to `.env` |
+| `secrets run <cmd>` | Run a command with authorized secrets injected |
 
 ### Backup & Share
 
 | Command | Description |
 |---------|-------------|
-| `secrets backup` | Create encrypted backup |
-| `secrets restore <file>` | Restore from backup |
+| `secrets backup` | Create an encrypted, atomic Vault snapshot |
+| `secrets restore <file>` | Validate and atomically restore a backup |
 | `secrets export` | Export secrets for team sharing |
 | `secrets import <file>` | Import shared secrets |
 
@@ -216,9 +225,13 @@ secrets run --env staging npm test
 
 ```bash
 cd your-project
-secrets project init    # One-time setup
-secrets sync            # Generate .env from vault
+secrets project init                  # One-time setup
+secrets project link DATABASE_URL     # Explicitly authorize a secret
+secrets project link API_KEY --env dev,staging
+secrets sync                          # Generate .env from authorized secrets
 ```
+
+`.secrets.yaml` is a value-free request manifest and is safe to review and share with the project. Repository content is not trusted: `project link` also records a local Vault approval. Both `sync` and `run` require the request and local approval, so modifying or cloning a repository cannot silently gain access to Vault Secrets.
 
 ### Run Without .env Files
 
@@ -229,6 +242,23 @@ secrets run npm start
 secrets run --env prod docker-compose up
 secrets run python manage.py runserver
 ```
+
+---
+
+## 💾 Backup and Recovery
+
+```bash
+# Prompts for the Master Password and a separate backup password
+secrets backup --output ~/vault-backup.enc
+
+# Validates the envelope, SQLite database, schema, Master Password,
+# and every encrypted Secret before replacing the current Vault
+secrets restore ~/vault-backup.enc
+```
+
+Backups use a versioned AES-256-GCM envelope and a transactionally consistent SQLite snapshot. Creation and restoration commit with atomic renames. Before restoration, the current Vault is preserved as an encrypted `vault-pre-restore-*.enc` backup under `~/.secrets/backups/`; its envelope uses the incoming backup password. Restoring that snapshot still requires the previous Vault Master Password.
+
+Do not run Vault-mutating commands concurrently with `restore`. Cross-process locking around the final restore rename is not yet implemented. If the current Vault is too corrupt to snapshot, `restore --discard-current` bypasses the pre-restore backup and requires explicit confirmation.
 
 ---
 
@@ -262,10 +292,13 @@ secrets import secrets.enc
 
 ### Protection Mechanisms
 
-- **Auto-lock**: Vault locks after 15 minutes of inactivity
-- **Brute-force protection**: 5-minute lockout after 3 failed attempts
-- **Memory safety**: Keys are cleared from memory on lock
-- **Audit trail**: Every access is logged with timestamp
+- **Memory-only Master Key**: Each CLI invocation prompts for the Master Password; no cross-process Session key is written to disk
+- **CLI attempt limiting**: 5-minute lockout after 3 failed attempts; this does not prevent offline attacks against a copied Vault
+- **Key cleanup**: In-memory key buffers are overwritten on lock where the runtime permits
+- **Validated recovery**: Backups are authenticated, SQLite-checked, fully decrypt-tested, and atomically installed
+- **Audit trail**: Core CRUD operations are logged; complete Sync, Run, Import, and Export semantics are on the hardening roadmap
+
+See [SECURITY.md](SECURITY.md) for the threat model, known limitations, and vulnerability reporting process.
 
 ### Password Requirements
 

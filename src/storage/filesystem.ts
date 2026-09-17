@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, writeFileSync, chmodSync, renameSync, unlinkSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, chmodSync, renameSync, unlinkSync, realpathSync } from 'fs';
 import { randomBytes } from 'crypto';
-import { dirname, join, basename } from 'path';
+import { dirname, join, basename, resolve } from 'path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type { ProjectConfig, UserConfig } from '../types/index.js';
 import { FILE_PERMISSIONS, PROJECT_CONFIG_FILE, GITIGNORE_FILE, ENV_FILE } from '../utils/constants.js';
@@ -8,6 +8,15 @@ import { ensureDirectory } from './database.js';
 
 export function fileExists(filePath: string): boolean {
   return existsSync(filePath);
+}
+
+export function normalizeProjectPath(projectPath: string): string {
+  const resolved = resolve(projectPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 export function readFile(filePath: string): string {
@@ -118,7 +127,7 @@ export function writeEnvFile(projectPath: string, secrets: Record<string, string
 }
 
 export function findProjectRoot(startPath: string): string | null {
-  let currentPath = startPath;
+  let currentPath = normalizeProjectPath(startPath);
 
   while (currentPath !== dirname(currentPath)) {
     if (fileExists(join(currentPath, PROJECT_CONFIG_FILE))) {

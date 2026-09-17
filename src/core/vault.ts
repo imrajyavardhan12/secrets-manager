@@ -3,9 +3,11 @@ import { randomUUID } from 'crypto';
 import type { Secret, SecretRow, Environment, VaultState, RuntimeState } from '../types/index.js';
 import { CryptoManager } from './crypto.js';
 import { AuditLogger } from './audit.js';
-import { SessionManager, getSessionManager } from './session.js';
+import { removeLegacySessionFile } from '../storage/legacy-session.js';
 import {
   initializeDatabase,
+  migrateDatabase,
+  resetDatabase,
   setVaultMeta,
   getVaultMeta,
   vaultExists
@@ -22,12 +24,14 @@ import {
 } from '../utils/errors.js';
 import {
   VAULT_DB_PATH,
+  LEGACY_SESSION_FILE_PATH,
   SCHEMA_VERSION,
   DEFAULT_AUTO_LOCK_TIMEOUT,
   MAX_FAILED_ATTEMPTS,
   LOCKOUT_DURATION_MS,
   MAX_SECRET_VALUE_SIZE
 } from '../utils/constants.js';
+import { dirname, join } from 'path';
 
 const PASSWORD_VERIFICATION_KEY = '__vault_verification__';
 const PASSWORD_VERIFICATION_VALUE = 'secrets-manager-v1';
@@ -36,7 +40,6 @@ export class VaultManager {
   private db: Database | null = null;
   private cryptoManager: CryptoManager | null = null;
   private auditLogger: AuditLogger | null = null;
-  private sessionManager: SessionManager;
   private dbPath: string;
   private state: RuntimeState = {
     masterKey: null,
@@ -50,7 +53,10 @@ export class VaultManager {
 
   constructor(dbPath: string = VAULT_DB_PATH) {
     this.dbPath = dbPath;
-    this.sessionManager = getSessionManager();
+    const legacySessionPath = dbPath === VAULT_DB_PATH
+      ? LEGACY_SESSION_FILE_PATH
+      : join(dirname(dbPath), '.vault-session');
+    removeLegacySessionFile(legacySessionPath);
     this.checkInitialization();
   }
 
@@ -71,18 +77,21 @@ export class VaultManager {
     return this.cryptoManager === null;
   }
 
-  hasActiveSession(): boolean {
-    // Check if there's a valid session file that can be used to unlock
-    return this.sessionManager.hasValidSession();
-  }
-
   getState(): VaultState {
     return this.state.vaultState as VaultState;
   }
 
   initialize(password: string, options: { force?: boolean; timeout?: number } = {}): void {
-    if (this.isInitialized() && !options.force) {
-      throw new VaultAlreadyInitializedError();
+    if (this.isInitialized()) {
+      if (!options.force) {
+        throw new VaultAlreadyInitializedError();
+      }
+
+      // A forced initialization must create a genuinely fresh vault. Reusing the
+      // existing schema while replacing its salt would strand all existing rows.
+      this.lock();
+      resetDatabase(this.dbPath);
+      this.state.vaultState = 'not_initialized' as VaultState;
     }
 
     const salt = CryptoManager.generateSalt();
@@ -102,38 +111,6 @@ export class VaultManager {
     this.autoLockTimeout = (options.timeout ?? DEFAULT_AUTO_LOCK_TIMEOUT) * 60 * 1000;
     this.startAutoLockTimer();
 
-    // Save session for persistence across CLI invocations
-    const timeoutMinutes = options.timeout ?? DEFAULT_AUTO_LOCK_TIMEOUT;
-    this.sessionManager.saveSession(this.cryptoManager.getMasterKey(), timeoutMinutes);
-  }
-
-  unlockFromSession(): boolean {
-    if (!this.isInitialized()) {
-      return false;
-    }
-
-    const masterKey = this.sessionManager.loadSession();
-    if (!masterKey) {
-      return false;
-    }
-
-    this.db = new Database(this.dbPath);
-    this.cryptoManager = CryptoManager.createFromMasterKey(masterKey);
-    this.auditLogger = new AuditLogger(this.db);
-    this.state.vaultState = 'unlocked' as VaultState;
-
-    const timeoutStr = getVaultMeta(this.db, 'auto_lock_timeout');
-    this.autoLockTimeout = parseInt(timeoutStr ?? String(DEFAULT_AUTO_LOCK_TIMEOUT)) * 60 * 1000;
-    this.startAutoLockTimer();
-
-    // Extend session on activity
-    this.sessionManager.extendSession(Math.ceil(this.autoLockTimeout / 60000));
-
-    return true;
-  }
-
-  hasValidSession(): boolean {
-    return this.sessionManager.hasValidSession();
   }
 
   unlock(password: string, options: { timeout?: number } = {}): boolean {
@@ -142,6 +119,13 @@ export class VaultManager {
     }
 
     this.db = new Database(this.dbPath);
+    try {
+      migrateDatabase(this.db);
+    } catch (error) {
+      this.db.close();
+      this.db = null;
+      throw error;
+    }
 
     this.loadLockoutState();
 
@@ -161,6 +145,8 @@ export class VaultManager {
     const saltBase64 = getVaultMeta(this.db, 'salt');
     
     if (!saltBase64) {
+      this.db.close();
+      this.db = null;
       throw new VaultNotInitializedError();
     }
 
@@ -198,9 +184,6 @@ export class VaultManager {
     this.autoLockTimeout = timeoutMinutes * 60 * 1000;
     this.startAutoLockTimer();
 
-    // Save session for persistence across CLI invocations
-    this.sessionManager.saveSession(this.cryptoManager.getMasterKey(), timeoutMinutes);
-
     return true;
   }
 
@@ -230,9 +213,6 @@ export class VaultManager {
 
   lock(): void {
     this.clearAutoLockTimer();
-
-    // Delete session file
-    this.sessionManager.deleteSession();
 
     if (this.cryptoManager) {
       this.cryptoManager.clearMasterKey();
@@ -532,23 +512,42 @@ export class VaultManager {
     return pattern.replace(/[%_\\]/g, '\\$&');
   }
 
-  getSecretsForSync(environment: Environment): Record<string, string> {
+  getSecretsForProject(linkedKeys: string[], environment: Environment): Record<string, string> {
     this.ensureUnlocked();
 
-    const secrets = this.listSecrets(environment);
-    const result: Record<string, string> = {};
+    const uniqueKeys = [...new Set(linkedKeys)];
+    if (uniqueKeys.length === 0) {
+      return {};
+    }
 
+    const placeholders = uniqueKeys.map(() => '?').join(', ');
+    const stmt = this.db!.prepare(`
+      SELECT * FROM secrets
+      WHERE key IN (${placeholders})
+        AND (environment = ? OR environment = 'all')
+      ORDER BY key, environment
+    `);
+    const rows = stmt.all(...uniqueKeys, environment) as SecretRow[];
     const keyMap = new Map<string, Secret>();
-    
-    for (const secret of secrets) {
+
+    for (const row of rows) {
+      const secret = this.rowToSecret(row);
       const existing = keyMap.get(secret.key);
       if (!existing || (secret.environment !== 'all' && existing.environment === 'all')) {
         keyMap.set(secret.key, secret);
       }
     }
 
+    const result: Record<string, string> = {};
+    const accessedAt = Date.now();
+    const updateLastUsed = this.db!.prepare('UPDATE secrets SET last_used_at = ? WHERE id = ?');
+
     for (const [key, secret] of keyMap) {
       result[key] = this.cryptoManager!.decrypt(secret.value);
+      updateLastUsed.run(accessedAt, secret.id);
+      this.auditLogger!.log('read', key, secret.environment, {
+        source: 'project'
+      });
     }
 
     return result;
@@ -572,6 +571,7 @@ export class VaultManager {
 
     const verificationEncrypted = getVaultMeta(tempDb, PASSWORD_VERIFICATION_KEY);
     if (!verificationEncrypted || !oldCrypto.verifyPassword(PASSWORD_VERIFICATION_VALUE, verificationEncrypted)) {
+      oldCrypto.clearMasterKey();
       tempDb.close();
       throw new WrongPasswordError(MAX_FAILED_ATTEMPTS);
     }
@@ -579,24 +579,37 @@ export class VaultManager {
     const newSalt = CryptoManager.generateSalt();
     const newCrypto = new CryptoManager(newPassword, newSalt);
 
-    const stmt = tempDb.prepare('SELECT * FROM secrets');
-    const secrets = stmt.all() as SecretRow[];
+    try {
+      const stmt = tempDb.prepare('SELECT * FROM secrets');
+      const secrets = stmt.all() as SecretRow[];
 
-    for (const secret of secrets) {
-      const decrypted = oldCrypto.decrypt(secret.value);
-      const reEncrypted = newCrypto.encrypt(decrypted);
+      // Complete every decryption before writing anything. A corrupted row must
+      // not leave the vault half-encrypted with the old and new keys.
+      const replacements = secrets.map(secret => ({
+        id: secret.id,
+        value: newCrypto.encrypt(oldCrypto.decrypt(secret.value))
+      }));
+      const newVerification = newCrypto.encrypt(PASSWORD_VERIFICATION_VALUE);
 
-      const updateStmt = tempDb.prepare('UPDATE secrets SET value = ? WHERE id = ?');
-      updateStmt.run(reEncrypted, secret.id);
+      tempDb.exec('BEGIN IMMEDIATE');
+      try {
+        const updateStmt = tempDb.prepare('UPDATE secrets SET value = ? WHERE id = ?');
+        for (const replacement of replacements) {
+          updateStmt.run(replacement.value, replacement.id);
+        }
+
+        setVaultMeta(tempDb, 'salt', Buffer.from(newSalt).toString('base64'));
+        setVaultMeta(tempDb, PASSWORD_VERIFICATION_KEY, newVerification);
+        tempDb.exec('COMMIT');
+      } catch (error) {
+        tempDb.exec('ROLLBACK');
+        throw error;
+      }
+    } finally {
+      oldCrypto.clearMasterKey();
+      newCrypto.clearMasterKey();
+      tempDb.close();
     }
-
-    setVaultMeta(tempDb, 'salt', Buffer.from(newSalt).toString('base64'));
-    
-    const newVerification = newCrypto.encrypt(PASSWORD_VERIFICATION_VALUE);
-    setVaultMeta(tempDb, PASSWORD_VERIFICATION_KEY, newVerification);
-
-    oldCrypto.clearMasterKey();
-    tempDb.close();
 
     if (!this.isLocked()) {
       this.lock();

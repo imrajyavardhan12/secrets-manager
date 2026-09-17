@@ -157,6 +157,30 @@ export async function promptExportPassword(): Promise<string> {
   return password;
 }
 
+export async function promptBackupPassword(): Promise<string> {
+  const { password } = await inquirer.prompt([
+    {
+      type: 'password',
+      name: 'password',
+      message: 'Create a backup password',
+      mask: '*',
+      validate: (input: string) => input.length >= 12 || 'Password must be at least 12 characters'
+    }
+  ]);
+  const { confirmPassword } = await inquirer.prompt([
+    {
+      type: 'password',
+      name: 'confirmPassword',
+      message: 'Confirm backup password',
+      mask: '*'
+    }
+  ]);
+  if (password !== confirmPassword) {
+    throw new PasswordMismatchError();
+  }
+  return password;
+}
+
 export async function promptImportPassword(): Promise<string> {
   return promptPassword('Import password');
 }
@@ -188,12 +212,8 @@ export async function ensureUnlocked(vault: VaultManager): Promise<void> {
     return;
   }
 
-  // Try to unlock from session first (no password prompt needed)
-  if (vault.unlockFromSession()) {
-    return;
-  }
-
-  // Session not available or expired, prompt for password
+  // Master Key material is process-local; every new CLI invocation must
+  // authenticate instead of recovering it from a disk Session.
   const password = await promptMasterPassword();
   vault.unlock(password);
 }

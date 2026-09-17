@@ -24,8 +24,6 @@ export function displayError(err: Error): void {
 
     if (err.code === 'VAULT_NOT_INITIALIZED') {
       info('Initialize vault with: ' + chalk.cyan('secrets init'));
-    } else if (err.code === 'VAULT_LOCKED') {
-      info('Unlock vault with: ' + chalk.cyan('secrets unlock'));
     } else if (err.code === 'SECRET_NOT_FOUND') {
       info('List available secrets: ' + chalk.cyan('secrets list'));
     }

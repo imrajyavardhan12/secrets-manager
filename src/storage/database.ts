@@ -1,11 +1,20 @@
 import { Database } from 'bun:sqlite';
-import { mkdirSync, existsSync, chmodSync } from 'fs';
+import { mkdirSync, existsSync, chmodSync, unlinkSync } from 'fs';
 import { dirname } from 'path';
 import { SCHEMA_VERSION, FILE_PERMISSIONS } from '../utils/constants.js';
+import { UnsupportedVaultVersionError } from '../utils/errors.js';
 
 export function ensureDirectory(dirPath: string): void {
   if (!existsSync(dirPath)) {
     mkdirSync(dirPath, { recursive: true, mode: FILE_PERMISSIONS.VAULT_DIR });
+  }
+}
+
+export function resetDatabase(dbPath: string): void {
+  for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    if (existsSync(path)) {
+      unlinkSync(path);
+    }
   }
 }
 
@@ -67,6 +76,17 @@ export function initializeDatabase(dbPath: string): Database {
     CREATE INDEX IF NOT EXISTS idx_project_secrets_project ON project_secrets(project_id);
     CREATE INDEX IF NOT EXISTS idx_project_secrets_secret ON project_secrets(secret_id);
 
+    CREATE TABLE IF NOT EXISTS project_links (
+      project_id TEXT NOT NULL,
+      secret_key TEXT NOT NULL,
+      environment TEXT NOT NULL,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY (project_id, secret_key, environment),
+      FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_project_links_project ON project_links(project_id);
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
       timestamp INTEGER NOT NULL,
@@ -83,9 +103,42 @@ export function initializeDatabase(dbPath: string): Database {
     CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
   `);
 
-  db.exec('PRAGMA foreign_keys = ON;');
+  migrateDatabase(db);
 
   return db;
+}
+
+export function migrateDatabase(db: Database): void {
+  db.exec('PRAGMA foreign_keys = ON;');
+
+  const version = getVaultMeta(db, 'version');
+  if (version === SCHEMA_VERSION) {
+    return;
+  }
+  if (version !== null && version !== '1.0.0') {
+    throw new UnsupportedVaultVersionError(version);
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS project_links (
+        project_id TEXT NOT NULL,
+        secret_key TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, secret_key, environment),
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_links_project ON project_links(project_id);
+    `);
+    setVaultMeta(db, 'version', SCHEMA_VERSION);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 export function setVaultMeta(db: Database, key: string, value: string): void {
